@@ -21,6 +21,9 @@ export async function api(path, { method = 'GET', body, formData, signal } = {})
     data = { error: text || `Request failed (${res.status})` };
   }
   if (!res.ok) {
+    if (res.status === 401 && data?.code === 'unauthorized' && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('knock-unauthorized'));
+    }
     const error = new Error(data?.error || `Request failed (${res.status})`);
     error.status = res.status;
     error.code = data?.code;

@@ -32,10 +32,10 @@ There are no subscriptions, no credit packs and no metered API calls anywhere in
 | Email writing | Built-in deterministic writer; optional local Ollama model | None (Ollama is optional) |
 | Sending | Your own Gmail via SMTP | Gmail address + 16-char App Password |
 | Reply / bounce tracking | Your own Gmail via IMAP | Same App Password |
-| Storage | Local SQLite file + local encryption key | None |
-| Hosting | Runs on your computer at `http://127.0.0.1:8787` | None |
+| Storage | Local SQLite file locally; free Turso (libSQL) database when deployed | None (Turso free plan, no card) |
+| Hosting | Runs on your computer at `http://127.0.0.1:8787`; or free Vercel Hobby + GitHub Actions cron | None |
 
-The only "cost" is your own Gmail account, which you already have.
+The only "cost" is your own Gmail account, which you already have. A public deployment is live at <https://knock-olive.vercel.app> (access-key gated).
 
 ---
 
@@ -75,20 +75,35 @@ npm start        # serves the built client + API from a single port
 | `npm start` | Serve API + built frontend at `http://127.0.0.1:8787` |
 | `npm run dev` | API with watch mode + Vite dev server |
 | `npm run build` | Build the React client |
-| `npm test` | 62 unit/integration tests (resume, matching, writer, contacts, scheduler, SMTP/IMAP mailer) |
+| `npm test` | Unit/integration tests (resume, matching, writer, contacts, scheduler, SMTP/IMAP mailer, auth gate, cron, lazy automation); the optional remote Turso test is skipped unless env vars are set |
 | `npm run smoke` | End-to-end API smoke test against a throwaway data dir with an in-process SMTP server |
 | `npm run seed:demo` | **Wipes** the target database and recreates the demo workspace (stop the server first) |
 
-### Deploy on Vercel (preview / demo)
+### Deploy on Vercel (persistent, phone-usable)
 
-The repo is Vercel-ready: `vercel.json` builds the Vite client into static files and routes `/api/*` to the Express app in `api/index.js`. Import the GitHub repo at [vercel.com/new](https://vercel.com/new) — no environment variables are required (Node 24 comes from `engines`).
+The repo is Vercel-ready: `vercel.json` builds the Vite client into static files and routes `/api/*` to the Express app in `api/index.js`. Serverless functions cannot keep a SQLite file between invocations, so the deployed setup uses the **free tiers** of Vercel (Hobby) + Turso (libSQL) + GitHub Actions + your own Gmail. No credit card, no paid APIs. A live instance runs at <https://knock-olive.vercel.app> (function region `bom1` / Mumbai, Turso database in `aws-ap-south-1`).
 
-On Vercel the app runs as a serverless function, so its storage differs from running locally:
+Set these environment variables in the Vercel project (Production):
 
-- The SQLite database lives in `/tmp/knock-data` and is **auto-seeded with the fictional demo workspace** on the first request to a fresh instance.
-- **State is ephemeral**: profile edits, imports, contacts and campaigns survive only for the life of that warm instance and reset on a cold start.
-- **Background loops are off** (no 20 s scheduler or 2 min IMAP poll). Use the UI's manual **Send due now** / **Refresh inbox** actions; any Gmail credentials you connect are kept only in that instance's `/tmp` database and are lost on cold start.
-- For real, persistent outreach, run Knock locally (`npm start`); see [Privacy & limitations](#privacy--limitations).
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `TURSO_DATABASE_URL` | Yes | `libsql://…turso.io` URL of a free Turso database |
+| `TURSO_AUTH_TOKEN` | Yes | Database token from `turso db tokens create <db>` |
+| `KNOCK_SECRET_KEY` | Yes | Stable secret (e.g. `openssl rand -base64 32`); encrypts the Gmail App Password / AI key with AES-256-GCM. Must not change between deploys or stored secrets become unreadable |
+| `KNOCK_ACCESS_KEY` | Yes | Passphrase that locks the deployed app. Login sets a signed, HttpOnly, SameSite=Lax cookie for 30 days; all `/api/*` routes except health, auth and the cron endpoint require it |
+| `KNOCK_CRON_SECRET` | Recommended | Shared secret for `POST /api/cron/tick` (sent as `Authorization: Bearer …`). Also add it as the `KNOCK_CRON_SECRET` secret in the GitHub repo for the scheduled workflow |
+| `KNOCK_LAZY_AUTOMATION` | No (default on) | Set `0` to disable the throttled scheduler/inbox tick triggered by authenticated API requests on Vercel |
+
+How the deployed app behaves:
+
+- **Persistent storage.** `api/index.js` opens Turso through `server/db-remote.js` — a synchronous facade over a worker thread running `@libsql/client/web`, so the existing synchronous query helpers work unchanged. The schema is created/migrated once on first use. A fresh remote database starts **clean** (no demo seed).
+- **Access gate.** Without a valid session cookie every API call returns `401`; the client shows a branded unlock screen. Mutations also reject cross-origin `Origin` headers, and login attempts are rate-limited.
+- **Automation without long-lived loops.** Authenticated API requests trigger a throttled background tick (scheduler if >20 s since last, inbox poll if >2 min and Gmail connected) held open with Vercel's `waitUntil`. In addition, `.github/workflows/cron.yml` calls `/api/cron/tick` every 5 minutes (GitHub Actions is free for public repos; scheduled runs can be delayed, and the lazy tick covers gaps). Both paths share timestamps in the database.
+- **No duplicate sends or replies.** Each `campaign_emails` row is claimed atomically via `claimed_at` before sending (stale claims expire after 10 minutes), and `messages.message_id` has a unique index so concurrent inbox polls can't record the same reply twice.
+- **Fallback.** If `TURSO_DATABASE_URL` is missing, the function falls back to an ephemeral `/tmp` SQLite database with no persistence.
+- **Cron caveat.** GitHub may pause scheduled workflows after 60 days without repository activity; opening the app still triggers the lazy tick, and the workflow can be re-enabled from the Actions tab.
+
+For purely local use, `npm start` still uses `./data/knock.sqlite` with no access key and no Turso account. See [Privacy & limitations](#privacy--limitations).
 
 ### Configuration
 
@@ -117,7 +132,7 @@ Knock never asks for your Google password and never uses a paid relay. It uses G
    - `imap.gmail.com:993` (TLS) is used to poll for replies, bounces and opt-outs.
 5. Click **Send test email** and confirm it arrives.
 
-How the App Password is stored: it is encrypted with AES-256-GCM using a random key in `data/secret.key` (created with mode `0600`) before touching SQLite. It is **never** returned by the settings API — only a `hasPassword` flag is exposed. **Disconnect Gmail** deletes the stored password. Campaigns and drafts stay.
+How the App Password is stored: it is encrypted with AES-256-GCM before touching SQLite. Locally the key is a random key in `data/secret.key` (created with mode `0600`); on Vercel it comes from `KNOCK_SECRET_KEY` so it stays stable across cold starts. It is **never** returned by the settings API — only a `hasPassword` flag is exposed. **Disconnect Gmail** deletes the stored password. Campaigns and drafts stay.
 
 > Dry-run campaigns work without Gmail connected. Live campaigns refuse to launch until the account is connected and verified.
 
@@ -157,12 +172,16 @@ Knock deliberately ships conservative defaults because this sends from your pers
 knock/
 ├── server/                 Express 5 API (ES modules)
 │   ├── index.js            HTTP server + background scheduler / IMAP poll loops
-│   ├── app.js              All /api routes, static client serving, SPA fallback
-│   ├── config.js           Env + paths (rootDir, dataDir, dbFile, keyFile…)
-│   ├── db.js               node:sqlite schema + tiny query helpers
-│   ├── context.js          Wires config + db + encryption + settings + profile
+│   ├── app.js              All /api routes, access gate, cron endpoint, static client, SPA fallback
+│   ├── config.js           Env + paths (rootDir, dataDir, dbFile, keyFile, Turso/auth/cron vars…)
+│   ├── db.js               SQLite schema (+ schema version), tiny query helpers, transactions
+│   ├── db-remote.js        Sync facade over remote libSQL (worker + SharedArrayBuffer/Atomics.wait)
+│   ├── db-worker.js        Worker thread: @libsql/client/web queries, exec/batch, interactive tx
+│   ├── context.js          Wires config + local/remote db + encryption + settings + profile
 │   └── services/
-│       ├── crypto.js       AES-256-GCM secret box (App Password, API key)
+│       ├── crypto.js       AES-256-GCM secret box (env key on Vercel, file key locally)
+│       ├── auth.js         Access-key login, signed session cookie, rate limiting
+│       ├── automation.js   Throttled lazy tick + inbox poll for serverless
 │       ├── settings.js     Defaults, validation-safe patch, public (secret-free) view
 │       ├── events.js       Activity log
 │       ├── http.js         Safe fetch, SSRF guard, robots.txt, domain helpers
@@ -176,9 +195,11 @@ knock/
 │       ├── campaigns.js    Campaign CRUD, regenerate/test-send, inbox, suppressions, dashboard stats
 │       └── demo.js         Reusable demo-workspace seeder (local seed + Vercel cold start)
 ├── api/
-│   └── index.js            Vercel serverless entry: /tmp SQLite + auto-seed + Express handler
+│   └── index.js            Vercel serverless entry: Turso DB + access gate + lazy ticks + Express handler
+├── .github/workflows/
+│   └── cron.yml            Scheduled call to /api/cron/tick (every 5 min)
 ├── client/                 React 19 + Vite + React Router + lucide-react
-│   └── src/pages/          Landing, Onboarding, Dashboard, Jobs, JobDetail, Leads,
+│   └── src/pages/          Landing, Login, Onboarding, Dashboard, Jobs, JobDetail, Leads,
 │                           Campaigns, CampaignNew, CampaignDetail, Inbox, Settings
 ├── scripts/
 │   ├── smoke.mjs           End-to-end API smoke test
@@ -193,12 +214,14 @@ knock/
 
 **Stack:** Node 24 · Express 5 · built-in `node:sqlite` (WAL) · Vite · React 19 · React Router 7 · lucide-react · `@fontsource-variable` fonts (Bricolage Grotesque + DM Sans) · nodemailer · imapflow · mailparser · cheerio · robots-parser · unpdf · mammoth · multer · luxon · tldts.
 
-**Database (SQLite, WAL):** `settings` (JSON sections incl. encrypted secrets), `jobs`, `contacts`, `campaigns`, `campaign_emails`, `messages` (inbound replies/auto-replies/bounces), `suppressions`, `events`. The schema is created automatically by `openDb()`; there are no migrations to run.
+**Database (SQLite locally, libSQL/Turso when deployed):** `knock_meta` (schema version), `settings` (JSON sections incl. encrypted secrets and automation timestamps), `jobs`, `contacts`, `campaigns`, `campaign_emails` (incl. `claimed_at` send lease), `messages` (inbound replies/auto-replies/bounces; unique `message_id`), `suppressions`, `events`. The schema is created/migrated automatically on first use; there are no manual migrations to run.
 
-**Background loops** (in `server/index.js`): scheduler tick every 20 s (overridable) and inbox poll every 2 min for connected accounts. Both skip overlapping runs and are disabled with `DISABLE_SCHEDULER=1`. There is also `POST /api/scheduler/tick` (the UI's "Send due now") and `POST /api/inbox/poll`. On Vercel (`api/index.js`) only the Express app runs — no background loops — with an ephemeral SQLite database in `/tmp`.
+**Background loops:** locally (`server/index.js`), scheduler tick every 20 s (overridable) and inbox poll every 2 min for connected accounts; both skip overlapping runs and are disabled with `DISABLE_SCHEDULER=1`. There is also `POST /api/scheduler/tick` (the UI's "Send due now") and `POST /api/inbox/poll`. On Vercel (`api/index.js`), authenticated requests kick off a throttled lazy tick via `waitUntil`, and the scheduled GitHub Actions workflow calls `POST /api/cron/tick` every 5 minutes. Email rows are claimed atomically before sending, so concurrent ticks on different warm instances cannot double-send.
 
 **API surface (grouped):**
 
+- Auth: `GET /api/auth/status`, `POST /api/auth/login`, `POST /api/auth/logout` (active when `KNOCK_ACCESS_KEY` is set)
+- Cron: `POST|GET /api/cron/tick` (Bearer `KNOCK_CRON_SECRET`)
 - Health/dashboard: `GET /api/health`, `GET /api/dashboard`
 - Profile/resume: `GET|PUT /api/profile`, `POST /api/resume/upload|text|sample`
 - Jobs: `GET /api/jobs`, `POST /api/jobs/refresh`, `POST /api/jobs/import-url`, `POST /api/jobs/import`, `GET|PATCH|DELETE /api/jobs/:id`, `POST /api/jobs/:id/find-contacts`, `POST /api/jobs/:id/contacts`
@@ -212,11 +235,14 @@ knock/
 ## Testing & verification
 
 ```bash
-npm test        # 70 tests, node:test — no network, no real email
+npm test        # 76 tests, node:test — no network, no real email (1 optional remote test skipped)
 npm run smoke   # boots the real server on a temp DATA_DIR + fake SMTP server
+
+# Optional: exercise the remote libSQL adapter against a Turso test database
+KNOCK_TEST_TURSO_URL=libsql://… KNOCK_TEST_TURSO_TOKEN=… npm test
 ```
 
-- **`npm test`** covers resume parsing/normalising and PDF extraction; job scoring; the local writer, scoring rules, AI provider + fallback; contact parsing (JSON-LD, escaped HTML, testimonials, title heuristics), pattern inference, manual CRUD; scheduler windows, caps, follow-ups, suppression, lifecycle and validation; and SMTP send / inbound reply, opt-out, auto-reply, bounce, dedupe and inbox listing against a local `smtp-server` double.
+- **`npm test`** covers resume parsing/normalising and PDF extraction; job scoring; the local writer, scoring rules, AI provider + fallback; contact parsing (JSON-LD, escaped HTML, testimonials, title heuristics), pattern inference, manual CRUD; scheduler windows, caps, follow-ups, suppression, lifecycle, claim leases and validation; SMTP send / inbound reply, opt-out, auto-reply, bounce, dedupe and inbox listing against a local `smtp-server` double; plus the access-key gate (cookie, tampering, origin check, logout), cron endpoint auth and lazy automation throttle. The remote adapter test runs only when `KNOCK_TEST_TURSO_URL`/`KNOCK_TEST_TURSO_TOKEN` are provided.
 - **`npm run smoke`** spawns `server/index.js` with a throwaway data directory and free port, then walks the whole product: fresh dashboard → sample resume → profile targets → job import/score → manual contacts + inferred opt-in rules → email preview → campaign create/duplicate block → edit/regenerate → launch → pause/resume/reschedule/cancel/delete → suppression blocking → settings validation → SMTP connect (bad + good credentials) → test sends → live-mode launch → disconnect → dashboard totals → SPA serving. It uses a local SMTP double, so no credentials or real inbox are needed.
 - Browser-level flows were verified with Playwright (desktop 1440 px and mobile 390 px): every route, the full campaign wizard, inbox kinds, no console errors and no horizontal overflow.
 
@@ -281,7 +307,7 @@ Across six reachable company sites (Resend, Hostinger, Cal.com, Chargebee, Brows
 
 ## Privacy & limitations
 
-- **Local by default.** Profile, resume text, contacts, emails and campaigns live in `data/knock.sqlite`. Secrets are AES-256-GCM encrypted with `data/secret.key`. Nothing is sent anywhere except the specific requests above (feeds, company pages, optional AI endpoint, Gmail).
+- **Local by default; deployed mode uses free cloud storage.** Locally, profile, resume text, contacts, emails and campaigns live in `data/knock.sqlite` with secrets encrypted using `data/secret.key`. The Vercel deployment stores them in a free Turso database and encrypts secrets with `KNOCK_SECRET_KEY`; the app is protected by `KNOCK_ACCESS_KEY` (signed HttpOnly cookie). Nothing is sent anywhere except the specific requests above (feeds, company pages, optional AI endpoint, Gmail, Turso, and the scheduled cron ping).
 - **Contact discovery is best-effort.** It reads public company web pages; it cannot see people who are not listed, and some sites render teams client-side or block bots. Check each contact before writing; add or edit manually when needed. Knock never fabricates a public email address or guesses one without labeling it as inferred.
 - **No paid databases.** Coverage is narrower than paid people-data providers.
 - **Deliverability is your Gmail's.** Knock spaces sends inside the window and enforces caps, but cannot guarantee inbox placement or replies.

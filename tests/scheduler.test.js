@@ -485,6 +485,33 @@ test('launch validation blocks live sends without an account, bad windows and em
   }
 });
 
+test('a live claim on a campaign email blocks duplicate sends until the claim goes stale', async () => {
+  const ctx = freshCtx();
+  try {
+    const { campaign } = await setupCampaign(ctx, { count: 1, daily_limit: 5, followup_days: [] });
+    launchCampaign(ctx, campaign.id, { now: new Date('2026-03-02T02:00:00.000Z') });
+    const row = scheduledRows(ctx.db, campaign.id)[0];
+    const dueAt = new Date(row.scheduled_for);
+
+    // Another warm serverless instance has claimed the row and is sending it.
+    run(ctx.db, 'UPDATE campaign_emails SET claimed_at = ? WHERE id = ?', dueAt.toISOString(), row.id);
+    const blocked = await schedulerTick(ctx, { now: dueAt });
+    assert.equal(blocked.sent, 0);
+    assert.equal(scheduledRows(ctx.db, campaign.id)[0].status, 'scheduled');
+    assert.equal(scheduledRows(ctx.db, campaign.id)[0].claimed_at, dueAt.toISOString());
+
+    // An abandoned claim expires after 10 minutes; the next tick sends the email.
+    const later = new Date(dueAt.getTime() + 11 * 60 * 1000);
+    const retried = await schedulerTick(ctx, { now: later });
+    assert.equal(retried.sent, 1);
+    const sent = scheduledRows(ctx.db, campaign.id)[0];
+    assert.equal(sent.status, 'sent');
+    assert.equal(sent.claimed_at, null);
+  } finally {
+    ctx.close();
+  }
+});
+
 test('live campaigns do nothing when the Gmail account is not connected', async () => {
   const ctx = freshCtx();
   try {

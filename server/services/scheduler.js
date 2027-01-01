@@ -381,20 +381,28 @@ function maybeCompleteCampaign(db, campaignId, now) {
   return false;
 }
 
-export async function schedulerTick(ctx, { now = new Date() } = {}) {
+const CLAIM_STALE_MS = 10 * 60 * 1000;
+
+export async function schedulerTick(ctx, { now = new Date(), budgetMs = 45000 } = {}) {
   if (schedulerTick._running) return { busy: true, sent: 0, simulated: 0, followups: 0, failed: 0, completed: 0, campaigns: 0 };
   schedulerTick._running = true;
   const { db, settings } = ctx;
   const summary = { busy: false, sent: 0, simulated: 0, followups: 0, failed: 0, completed: 0, campaigns: 0 };
+  const startedAt = Date.now();
+  let budgetExceeded = false;
   try {
     // A live account that is not currently connected cannot send; dry campaigns can still run.
     const account = settings.getEmailAccount();
     const active = many(db, "SELECT * FROM campaigns WHERE status = 'active' ORDER BY id ASC");
     summary.campaigns = active.length;
     if (!active.length) return summary;
+    // Release claims abandoned by a crashed or timed-out invocation so the
+    // same email can be retried on a later tick.
+    run(db, 'UPDATE campaign_emails SET claimed_at = NULL WHERE claimed_at IS NOT NULL AND claimed_at < ?', new Date(now.getTime() - CLAIM_STALE_MS).toISOString());
     const accountCap = Math.max(1, Number(settings.get().sending?.accountDailyCap) || 40);
 
     for (const rawCampaign of active) {
+      if (budgetExceeded) break;
       const campaign = parseCampaign(rawCampaign);
       const dryRun = campaign.mode !== 'live';
       if (!dryRun && !account) continue;
@@ -431,31 +439,48 @@ export async function schedulerTick(ctx, { now = new Date() } = {}) {
 
       for (const item of due) {
         if (campaignSentToday >= dailyLimit || accountSentToday >= accountCap) break;
+        if (Date.now() - startedAt > budgetMs) {
+          budgetExceeded = true;
+          break;
+        }
         const fresh = one(db, 'SELECT * FROM campaign_emails WHERE id = ?', item.row.id);
         if (!fresh) continue;
-        if (item.kind === 'initial') {
-          if (!['queued', 'scheduled'].includes(fresh.status)) continue;
-          const result = await sendInitial(ctx, campaign, fresh, { now, dryRun, account });
-          if (result.outcome === 'sent') {
-            campaignSentToday += 1;
-            accountSentToday += 1;
-            summary.sent += 1;
-            if (dryRun) summary.simulated += 1;
-          } else if (result.outcome === 'failed') {
-            summary.failed += 1;
+        // Atomically claim the row so two warm serverless instances (or a
+        // cron tick racing a manual tick) cannot send the same email twice.
+        const claimStamp = now.toISOString();
+        const claimed = run(db, 'UPDATE campaign_emails SET claimed_at = ? WHERE id = ? AND claimed_at IS NULL', claimStamp, fresh.id).changes === 1;
+        if (!claimed) continue;
+        try {
+          if (item.kind === 'initial') {
+            if (!['queued', 'scheduled'].includes(fresh.status)) continue;
+            const result = await sendInitial(ctx, campaign, fresh, { now, dryRun, account });
+            if (result.outcome === 'sent') {
+              campaignSentToday += 1;
+              accountSentToday += 1;
+              summary.sent += 1;
+              if (dryRun) summary.simulated += 1;
+            } else if (result.outcome === 'failed') {
+              summary.failed += 1;
+            }
+          } else {
+            if (fresh.status !== 'sent' || !fresh.followup_due_at) continue;
+            const result = await sendFollowup(ctx, campaign, fresh, { now, dryRun, account });
+            if (result.outcome === 'followup') {
+              campaignSentToday += 1;
+              accountSentToday += 1;
+              summary.followups += 1;
+              summary.sent += 1;
+              if (dryRun) summary.simulated += 1;
+            } else if (result.outcome === 'followup_failed') {
+              summary.failed += 1;
+            }
           }
-        } else {
-          if (fresh.status !== 'sent' || !fresh.followup_due_at) continue;
-          const result = await sendFollowup(ctx, campaign, fresh, { now, dryRun, account });
-          if (result.outcome === 'followup') {
-            campaignSentToday += 1;
-            accountSentToday += 1;
-            summary.followups += 1;
-            summary.sent += 1;
-            if (dryRun) summary.simulated += 1;
-          } else if (result.outcome === 'followup_failed') {
-            summary.failed += 1;
-          }
+        } finally {
+          run(db, 'UPDATE campaign_emails SET claimed_at = NULL WHERE id = ? AND claimed_at = ?', fresh.id, claimStamp);
+        }
+        if (Date.now() - startedAt > budgetMs) {
+          budgetExceeded = true;
+          break;
         }
       }
       if (maybeCompleteCampaign(db, campaign.id, now)) summary.completed += 1;

@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { NavLink, Outlet, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import {
-  Briefcase, Inbox, LayoutDashboard, MailCheck, Send, Settings, UserRound, Users, Zap,
+  Briefcase, Inbox, LayoutDashboard, LogOut, MailCheck, Send, Settings, UserRound, Users, Zap,
 } from 'lucide-react';
 import { api } from './api.js';
+import { AuthContext, useAuth } from './auth-context.js';
 import { ToastProvider } from './components/ui.jsx';
+import Login from './pages/Login.jsx';
 import Landing from './pages/Landing.jsx';
 import Onboarding from './pages/Onboarding.jsx';
 import Dashboard from './pages/Dashboard.jsx';
@@ -45,6 +47,7 @@ function ScrollToTop() {
 function AppLayout() {
   const location = useLocation();
   const navigate = useNavigate();
+  const auth = useAuth();
   const [summary, setSummary] = useState(null);
   useEffect(() => {
     let alive = true;
@@ -99,6 +102,11 @@ function AppLayout() {
             <span>{summary?.email_connected ? 'Gmail connected' : summary === null ? 'Checking…' : 'Gmail not connected'}</span>
             <i />
           </button>
+          {auth.required ? (
+            <button type="button" className="side-lock" onClick={auth.logout}>
+              <LogOut size={15} /><span>Sign out</span>
+            </button>
+          ) : null}
         </div>
       </aside>
 
@@ -107,6 +115,9 @@ function AppLayout() {
         <div className="mobile-top-actions">
           <NavLink to="/profile" className="icon-btn" aria-label="Profile"><UserRound size={19} /></NavLink>
           <NavLink to="/settings" className="icon-btn" aria-label="Settings"><Settings size={19} /></NavLink>
+          {auth.required ? (
+            <button type="button" className="icon-btn" onClick={auth.logout} aria-label="Sign out"><LogOut size={18} /></button>
+          ) : null}
         </div>
       </header>
 
@@ -144,26 +155,69 @@ function NotFound() {
 }
 
 export default function App() {
+  const [auth, setAuth] = useState({ loading: true, required: false, authenticated: true });
+
+  useEffect(() => {
+    let alive = true;
+    api('/api/auth/status')
+      .then((status) => {
+        if (!alive) return;
+        setAuth({ loading: false, required: Boolean(status.required), authenticated: Boolean(status.authenticated) });
+      })
+      .catch(() => {
+        if (alive) setAuth({ loading: false, required: false, authenticated: true });
+      });
+    const onUnauthorized = () => setAuth({ loading: false, required: true, authenticated: false });
+    window.addEventListener('knock-unauthorized', onUnauthorized);
+    return () => {
+      alive = false;
+      window.removeEventListener('knock-unauthorized', onUnauthorized);
+    };
+  }, []);
+
+  const logout = async () => {
+    try {
+      await api('/api/auth/logout', { method: 'POST', body: {} });
+    } catch {
+      /* the cookie is cleared server-side when reachable; show the gate regardless */
+    }
+    setAuth({ loading: false, required: true, authenticated: false });
+  };
+
+  if (auth.loading) {
+    return (
+      <div className="gate">
+        <div className="gate-loading"><span className="spin" aria-hidden="true" /> Opening Knock…</div>
+      </div>
+    );
+  }
+
+  if (auth.required && !auth.authenticated) {
+    return <Login onSuccess={() => setAuth({ loading: false, required: true, authenticated: true })} />;
+  }
+
   return (
-    <ToastProvider>
-      <ScrollToTop />
-      <Routes>
-        <Route path="/" element={<Landing />} />
-        <Route path="/onboarding" element={<Onboarding />} />
-        <Route element={<AppLayout />}>
-          <Route path="/dashboard" element={<Dashboard />} />
-          <Route path="/jobs" element={<Jobs />} />
-          <Route path="/jobs/:id" element={<JobDetail />} />
-          <Route path="/leads" element={<Leads />} />
-          <Route path="/profile" element={<Onboarding editMode />} />
-          <Route path="/campaigns" element={<Campaigns />} />
-          <Route path="/campaigns/new" element={<CampaignNew />} />
-          <Route path="/campaigns/:id" element={<CampaignDetail />} />
-          <Route path="/inbox" element={<InboxPage />} />
-          <Route path="/settings" element={<SettingsPage />} />
-          <Route path="*" element={<NotFound />} />
-        </Route>
-      </Routes>
-    </ToastProvider>
+    <AuthContext.Provider value={{ required: auth.required, logout }}>
+      <ToastProvider>
+        <ScrollToTop />
+        <Routes>
+          <Route path="/" element={<Landing />} />
+          <Route path="/onboarding" element={<Onboarding />} />
+          <Route element={<AppLayout />}>
+            <Route path="/dashboard" element={<Dashboard />} />
+            <Route path="/jobs" element={<Jobs />} />
+            <Route path="/jobs/:id" element={<JobDetail />} />
+            <Route path="/leads" element={<Leads />} />
+            <Route path="/profile" element={<Onboarding editMode />} />
+            <Route path="/campaigns" element={<Campaigns />} />
+            <Route path="/campaigns/new" element={<CampaignNew />} />
+            <Route path="/campaigns/:id" element={<CampaignDetail />} />
+            <Route path="/inbox" element={<InboxPage />} />
+            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="*" element={<NotFound />} />
+          </Route>
+        </Routes>
+      </ToastProvider>
+    </AuthContext.Provider>
   );
 }

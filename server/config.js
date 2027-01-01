@@ -35,6 +35,13 @@ export function loadConfig(overrides = {}) {
     dataDir,
     dbFile: path.join(dataDir, 'knock.sqlite'),
     keyFile: path.join(dataDir, 'secret.key'),
+    tursoUrl: overrides.tursoUrl ?? process.env.TURSO_DATABASE_URL ?? '',
+    tursoAuthToken: overrides.tursoAuthToken ?? process.env.TURSO_AUTH_TOKEN ?? '',
+    dbTimeoutMs: overrides.dbTimeoutMs ?? int(process.env.KNOCK_DB_TIMEOUT_MS, 30000),
+    secretKey: overrides.secretKey ?? process.env.KNOCK_SECRET_KEY ?? '',
+    accessKey: overrides.accessKey ?? process.env.KNOCK_ACCESS_KEY ?? '',
+    cronSecret: overrides.cronSecret ?? (process.env.KNOCK_CRON_SECRET || process.env.CRON_SECRET || ''),
+    lazyAutomation: overrides.lazyAutomation ?? process.env.KNOCK_LAZY_AUTOMATION === '1',
     clientDist: path.join(rootDir, 'client', 'dist'),
     port: overrides.port ?? int(process.env.PORT, 8787),
     host: overrides.host ?? process.env.HOST ?? '127.0.0.1',
@@ -44,7 +51,7 @@ export function loadConfig(overrides = {}) {
     allowPrivateFetch: overrides.allowPrivateFetch ?? process.env.ALLOW_PRIVATE_FETCH === '1',
     skipMxCheck: overrides.skipMxCheck ?? process.env.SKIP_MX_CHECK === '1',
     fetchImpl: overrides.fetchImpl ?? globalThis.fetch,
-    version: '1.0.0',
+    version: '1.1.0',
     userAgent: 'Knock/1.0 (local zero-cost career agent; respects robots.txt)',
   };
 }

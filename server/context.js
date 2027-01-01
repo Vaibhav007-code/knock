@@ -1,13 +1,20 @@
 import { loadConfig } from './config.js';
-import { openDb } from './db.js';
+import { openDb, ensureSchema } from './db.js';
+import { openRemoteDb } from './db-remote.js';
 import { createSecretBox } from './services/crypto.js';
 import { createSettings } from './services/settings.js';
 import { normalizeProfile } from './services/resume.js';
 
 export function createContext(overrides = {}) {
   const config = loadConfig(overrides);
-  const db = openDb(config.dbFile);
-  const secretBox = createSecretBox(config.keyFile);
+  let db;
+  if (config.tursoUrl) {
+    db = openRemoteDb({ url: config.tursoUrl, authToken: config.tursoAuthToken, timeoutMs: config.dbTimeoutMs });
+    ensureSchema(db);
+  } else {
+    db = openDb(config.dbFile);
+  }
+  const secretBox = createSecretBox(config.keyFile, { secretKey: config.secretKey });
   const settings = createSettings({ db, secretBox });
 
   const ctx = {

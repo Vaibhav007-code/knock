@@ -153,13 +153,21 @@ function looksLikeOptOut(text, subject) {
 }
 
 function insertMessage(db, { campaignId, campaignEmailId, direction = 'inbound', msg, isOptOut = 0, isAutoReply = 0, dedupeKey }) {
-  run(
-    db,
-    `INSERT INTO messages (campaign_id, campaign_email_id, direction, from_email, to_email, subject, body, snippet, message_id, in_reply_to, is_opt_out, is_auto_reply, received_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    campaignId, campaignEmailId, direction, msg.fromEmail, msg.toEmail || '', msg.subject, msg.text,
-    msg.text.replace(/\s+/g, ' ').trim().slice(0, 260), dedupeKey, msg.inReplyTo || null, isOptOut ? 1 : 0, isAutoReply ? 1 : 0, msg.date, nowIso(),
-  );
+  try {
+    run(
+      db,
+      `INSERT INTO messages (campaign_id, campaign_email_id, direction, from_email, to_email, subject, body, snippet, message_id, in_reply_to, is_opt_out, is_auto_reply, received_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      campaignId, campaignEmailId, direction, msg.fromEmail, msg.toEmail || '', msg.subject, msg.text,
+      msg.text.replace(/\s+/g, ' ').trim().slice(0, 260), dedupeKey, msg.inReplyTo || null, isOptOut ? 1 : 0, isAutoReply ? 1 : 0, msg.date, nowIso(),
+    );
+    return true;
+  } catch (error) {
+    // A concurrent IMAP poll (warm serverless instance or cron racing a lazy
+    // tick) may insert the same Message-ID between our lookup and insert.
+    if (/UNIQUE constraint failed/i.test(String(error?.message || ''))) return false;
+    throw error;
+  }
 }
 
 export function processInboundMessage(ctx, parsed) {
@@ -186,7 +194,9 @@ export function processInboundMessage(ctx, parsed) {
       addEvent(db, 'email_bounced', `Email bounced: ${row.contact_name || row.contact_email}`, `${row.company || row.contact_email} — ${msg.subject || 'delivery failure'}`.slice(0, 240));
     }
     const first = matched[0];
-    insertMessage(db, { campaignId: first.campaign_id, campaignEmailId: first.id, msg, dedupeKey });
+    if (!insertMessage(db, { campaignId: first.campaign_id, campaignEmailId: first.id, msg, dedupeKey })) {
+      return { type: 'duplicate' };
+    }
     return { type: 'bounce', matched: matched.map((m) => ({ email: m.contact_email, id: m.id, campaign_id: m.campaign_id })) };
   }
 
@@ -212,7 +222,9 @@ export function processInboundMessage(ctx, parsed) {
   }
 
   if (isAutoReply(msg)) {
-    insertMessage(db, { campaignId: match.campaign_id, campaignEmailId: match.id, msg, isAutoReply: 1, dedupeKey });
+    if (!insertMessage(db, { campaignId: match.campaign_id, campaignEmailId: match.id, msg, isAutoReply: 1, dedupeKey })) {
+      return { type: 'duplicate' };
+    }
     addEvent(db, 'auto_reply', `Auto-reply from ${match.contact_name || match.contact_email}`, 'Sequence continues — this looks automatic, not a real reply.');
     return { type: 'auto_reply', campaign_email_id: match.id, campaign_id: match.campaign_id };
   }
@@ -223,7 +235,9 @@ export function processInboundMessage(ctx, parsed) {
   if (optOut) {
     run(db, "INSERT INTO suppressions (email, reason, created_at) VALUES (?, 'opt_out', ?) ON CONFLICT(email) DO NOTHING", sender, now);
   }
-  insertMessage(db, { campaignId: match.campaign_id, campaignEmailId: match.id, msg, isOptOut: optOut ? 1 : 0, dedupeKey });
+  if (!insertMessage(db, { campaignId: match.campaign_id, campaignEmailId: match.id, msg, isOptOut: optOut ? 1 : 0, dedupeKey })) {
+    return { type: 'duplicate' };
+  }
   addEvent(
     db,
     optOut ? 'opt_out' : 'reply',

@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 
 export const nowIso = () => new Date().toISOString();
+const SCHEMA_VERSION = '3';
 
 export function openDb(file) {
   const db = new DatabaseSync(file);
@@ -12,7 +13,21 @@ export function openDb(file) {
 }
 
 function migrate(db) {
-  db.exec(`
+  // Fast path for remote databases: one cheap lookup skips all DDL once the
+  // schema is current, keeping cold starts quick.
+  try {
+    const versionRow = db.prepare("SELECT value FROM knock_meta WHERE key = 'schema_version'").get();
+    if (versionRow && String(versionRow.value) === SCHEMA_VERSION) return;
+  } catch {
+    /* metadata table does not exist yet — fall through to full migration */
+  }
+
+  const schemaSql = `
+    CREATE TABLE IF NOT EXISTS knock_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -125,6 +140,7 @@ function migrate(db) {
       message_ids TEXT NOT NULL DEFAULT '[]',
       retry_count INTEGER NOT NULL DEFAULT 0,
       last_error TEXT,
+      claimed_at TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -149,6 +165,7 @@ function migrate(db) {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_messages_campaign ON messages(campaign_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_message_id ON messages(message_id);
 
     CREATE TABLE IF NOT EXISTS suppressions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -156,16 +173,35 @@ function migrate(db) {
       reason TEXT NOT NULL DEFAULT 'manual',
       created_at TEXT NOT NULL
     );
-  `);
+  `;
+  if (db.remote && typeof db.batch === 'function') {
+    db.batch(schemaSql.split(';').map((s) => s.trim()).filter(Boolean));
+  } else {
+    db.exec(schemaSql);
+  }
 
   // Lightweight column migrations for databases created by earlier builds.
   const ensureColumn = (table, column, ddl) => {
     const cols = db.prepare(`PRAGMA table_info(${table})`).all();
-    if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+    if (!cols.some((c) => c.name === column)) {
+      try {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+      } catch (error) {
+        // Two cold serverless instances can race the same migration.
+        if (!/duplicate column name/i.test(String(error?.message || ''))) throw error;
+      }
+    }
   };
   ensureColumn('campaigns', 'updated_at', "TEXT NOT NULL DEFAULT ''");
   ensureColumn('contacts', 'source', "TEXT NOT NULL DEFAULT 'discovered'");
   ensureColumn('messages', 'is_auto_reply', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('campaign_emails', 'claimed_at', 'TEXT');
+
+  db.prepare("INSERT INTO knock_meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(SCHEMA_VERSION);
+}
+
+export function ensureSchema(db) {
+  migrate(db);
 }
 
 export function one(db, sql, ...params) {

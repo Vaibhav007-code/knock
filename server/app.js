@@ -25,6 +25,7 @@ import {
   verifyEmailAccount, sendTestEmail, pollInbox,
 } from './services/mailer.js';
 import { generateEmail, callAi } from './services/writer.js';
+import { createAuth, safeEqual } from './services/auth.js';
 
 const ah = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
@@ -36,11 +37,121 @@ function intParam(value) {
 export function createApp(ctx) {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Frame-Options', 'DENY');
+    if (req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
+  const auth = createAuth({ accessKey: ctx.config.accessKey, sessionKey: ctx.config.secretKey || '' });
+
+  // -------------------------------------------------------------------------
+  // Access gate (active when KNOCK_ACCESS_KEY is configured — i.e. deployed)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/auth/status', (req, res) => {
+    res.json({ required: auth.required, authenticated: auth.isAuthenticated(req) });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    if (!auth.required) {
+      res.json({ ok: true });
+      return;
+    }
+    const wait = auth.retryAfter(req);
+    if (wait > 0) {
+      res.setHeader('Retry-After', String(wait));
+      res.status(429).json({ error: 'Too many attempts. Try again in a few minutes.', code: 'rate_limited' });
+      return;
+    }
+    const input = req.body?.key ?? req.body?.accessKey ?? '';
+    if (!auth.checkKey(input)) {
+      auth.recordFailure(req);
+      res.status(401).json({ error: 'That access key does not match.', code: 'invalid_access_key' });
+      return;
+    }
+    auth.clearFailures(req);
+    auth.setSession(req, res);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    auth.clearSession(req, res);
+    res.json({ ok: true });
+  });
+
+  // Cron entry for scheduled ticks (GitHub Actions, Vercel Cron, etc.). Uses
+  // its own shared secret so it works without a browser session cookie.
+  app.all('/api/cron/tick', ah(async (req, res) => {
+    const secret = ctx.config.cronSecret;
+    if (!secret) {
+      res.status(503).json({ error: 'Cron is not configured for this deployment.', code: 'cron_not_configured' });
+      return;
+    }
+    const header = String(req.headers.authorization || '');
+    const bearer = header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
+    const provided = bearer || String(req.headers['x-cron-secret'] || '');
+    if (!provided || !safeEqual(provided, secret)) {
+      res.status(401).json({ error: 'Invalid cron secret.', code: 'unauthorized' });
+      return;
+    }
+    const startedAt = Date.now();
+    const tick = await schedulerTick(ctx, { budgetMs: 25000 });
+    let inbox = null;
+    let polled = false;
+    if (ctx.settings.getPublic().email.connected && Date.now() - startedAt < 35000) {
+      inbox = await pollInbox(ctx);
+      polled = true;
+    }
+    const autoPatch = { lastTickAt: new Date(startedAt).toISOString() };
+    if (polled) autoPatch.lastPollAt = new Date().toISOString();
+    try {
+      ctx.settings.patch({ automation: autoPatch });
+    } catch (error) {
+      console.error('[cron] could not save automation timestamps:', error.message);
+    }
+    res.json({ ok: true, tick, inbox, elapsedMs: Date.now() - startedAt });
+  }));
+
+  app.use((req, res, next) => {
+    if (!req.path.startsWith('/api/')) return next();
+    if (req.path === '/api/health') return next();
+    if (req.path.startsWith('/api/auth/')) return next();
+    if (req.path === '/api/cron/tick') return next();
+    if (auth.required) {
+      // Same-origin check for mutations (defence in depth alongside SameSite=Lax).
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+        const origin = req.headers.origin;
+        if (origin) {
+          let originHost = '';
+          try {
+            originHost = new URL(origin).host;
+          } catch {
+            originHost = '';
+          }
+          const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+          if (!originHost || originHost !== host) {
+            res.status(403).json({ error: 'Cross-origin request blocked.', code: 'bad_origin' });
+            return;
+          }
+        }
+      }
+      if (!auth.isAuthenticated(req)) {
+        res.status(401).json({ error: 'Enter your Knock access key to continue.', code: 'unauthorized' });
+        return;
+      }
+    }
+    if (ctx.config.lazyAutomation && typeof ctx.triggerAutoTick === 'function') {
+      try {
+        ctx.triggerAutoTick(req);
+      } catch (error) {
+        console.error('[automation] trigger failed:', error.message);
+      }
+    }
     next();
   });
 

@@ -1,0 +1,35 @@
+name: Knock cron tick
+
+# Drives the deployed scheduler + inbox poller every few minutes. GitHub may
+# delay scheduled runs slightly; the app also runs a throttled lazy tick on
+# authenticated requests, so due emails still go out when you open it.
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: knock-cron
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Trigger Knock scheduler tick + inbox poll
+        env:
+          KNOCK_URL: https://knock-olive.vercel.app
+          KNOCK_CRON_SECRET: ${{ secrets.KNOCK_CRON_SECRET }}
+        run: |
+          if [ -z "$KNOCK_CRON_SECRET" ]; then
+            echo "KNOCK_CRON_SECRET repository secret is not set" >&2
+            exit 1
+          fi
+          curl --fail-with-body --silent --show-error \
+            --retry 2 --retry-delay 5 --max-time 55 \
+            -X POST "$KNOCK_URL/api/cron/tick" \
+            -H "Authorization: Bearer $KNOCK_CRON_SECRET" \
+            -H "content-type: application/json" \
+            -d '{}'
+          echo

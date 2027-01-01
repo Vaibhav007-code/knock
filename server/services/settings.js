@@ -25,6 +25,10 @@ export const DEFAULT_SETTINGS = {
   workspace: {
     activeCampaignId: null,
   },
+  automation: {
+    lastTickAt: null,
+    lastPollAt: null,
+  },
 };
 
 const SECRET_PATHS = [
@@ -135,6 +139,8 @@ export function createSettings({ db, secretBox }) {
           current.sending = { ...current.sending, ...value };
         } else if (key === 'workspace' && value && typeof value === 'object') {
           current.workspace = { ...current.workspace, ...value };
+        } else if (key === 'automation' && value && typeof value === 'object') {
+          current.automation = { ...current.automation, ...value };
         } else if (key === 'profile') {
           current.profile = value;
         } else {
@@ -149,6 +155,7 @@ export function createSettings({ db, secretBox }) {
         watchlist: current.watchlist,
         profile: current.profile,
         workspace: current.workspace,
+        automation: current.automation,
       };
       writeRaw(toStore);
       return this.getPublic();

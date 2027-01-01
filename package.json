@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Knock \u2014 a zero-cost, local-first career outreach agent. Find jobs, find the hiring manager, write a grounded email, send from your own Gmail and follow up.",
+  "description": "Knock — a zero-cost, local-first career outreach agent. Find jobs, find the hiring manager, write a grounded email, send from your own Gmail and follow up.",
   "workspaces": [
     "client"
   ],
@@ -19,6 +19,8 @@
     "node": "24.x"
   },
   "dependencies": {
+    "@libsql/client": "^0.18.0",
+    "@vercel/functions": "^4.0.10",
     "cheerio": "^1.2.0",
     "express": "^5.3.0",
     "imapflow": "^2.16.0",
